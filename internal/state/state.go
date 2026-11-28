@@ -218,10 +218,14 @@ func (t *Tracker) Admit(e entity.Entity, origin string, now time.Time) error {
 	// stricter of the old and the new environment's limits, so retyping a ground unit as a satellite can't move it.
 	if f, ok := fixOf(e); ok && r.hasFix {
 		dt := updated.Sub(r.updated)
-		if limit := t.limit(r.env, environmentOf(e)); limit > 0 {
+		if limit, env := t.limit(r.env, environmentOf(e)); limit > 0 {
 			if v := ImpliedSpeed(r.fix, f, dt); v > limit {
-				return fmt.Errorf("%w: moving %.0f m in %s means at least %.0f m/s, over the %.0f m/s limit for %s",
-					ErrImplausible, distance(r.fix, f), dt, v, limit, environmentOf(e))
+				retyped := ""
+				if r.env != environmentOf(e) {
+					retyped = fmt.Sprintf(" (last published as %s, now reported as %s)", r.env, environmentOf(e))
+				}
+				return fmt.Errorf("%w: moving %.0f m in %s means at least %.0f m/s, over the %.0f m/s limit for %s%s",
+					ErrImplausible, distance(r.fix, f), dt, v, limit, env, retyped)
 			}
 		}
 	}
@@ -248,16 +252,17 @@ func (t *Tracker) Record(e entity.Entity, origin string, now time.Time) {
 	t.entities[id] = r
 }
 
-// limit returns the stricter of two environments' speed limits, or 0 when neither has one.
-func (t *Tracker) limit(a, b entity.Environment) float64 {
+// limit returns the stricter of two environments' speed limits and the environment it belongs to, or 0 when neither
+// has one.
+func (t *Tracker) limit(a, b entity.Environment) (float64, entity.Environment) {
 	la, lb := t.maxSpeed[a], t.maxSpeed[b]
 	switch {
 	case la <= 0:
-		return lb
-	case lb <= 0:
-		return la
+		return lb, b
+	case lb <= 0 || la <= lb:
+		return la, a
 	}
-	return min(la, lb)
+	return lb, b
 }
 
 // ImpliedSpeed is the slowest speed, in meters per second, that explains moving from a to b in dt: the great-circle

@@ -3,6 +3,7 @@ package state_test
 import (
 	"errors"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -263,6 +264,11 @@ func TestRetypeCantEscapeTheLimit(t *testing.T) {
 	tr := newTracker(t, state.Config{})
 	tr.Record(moving(t0, 40, -105, 0, entity.EnvironmentLand), "", t0)
 	admit(t, tr, moving(t0.Add(time.Second), 41, -105, 0, entity.EnvironmentSpace), t0.Add(time.Second), state.ErrImplausible)
+	// The message names the environment whose limit applied, not the one that has none.
+	err := tr.Admit(moving(t0.Add(time.Second), 41, -105, 0, entity.EnvironmentSpace), "", t0.Add(time.Second))
+	if want := "limit for ENVIRONMENT_LAND (last published as ENVIRONMENT_LAND, now reported as ENVIRONMENT_SPACE)"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("err = %v, want it to say %q", err, want)
+	}
 
 	// And the other way: a satellite retyped as a ground unit is held to the ground limit.
 	tr = newTracker(t, state.Config{})

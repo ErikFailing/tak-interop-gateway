@@ -38,6 +38,9 @@ type Case struct {
 	// ends the stream. When both are nil the attack is accepted, and Check says what must hold about the result.
 	Stage, Cause error
 	Check        func(entity.Entity) error
+	// MaxEntities is the gateway's -max-entities the case assumes, or 0 for the default. Only the entity-limit case
+	// sets it: the default limit takes 100,000 entities to reach.
+	MaxEntities int
 }
 
 // StreamFatal reports whether the case ends the stream it is sent on, as the framer's errors do.
@@ -72,6 +75,18 @@ func edit(b []byte, old, replacement string) []byte {
 		panic(fmt.Sprintf("hostile: %q not found in %s", old, s))
 	}
 	return []byte(strings.Replace(s, old, replacement, 1))
+}
+
+// without removes an element from an event's XML: everything from the first open through the first close after it. It
+// panics if either isn't there, which would be a bug in this package.
+func without(b []byte, open, close string) []byte {
+	s := string(b)
+	i := strings.Index(s, open)
+	j := strings.Index(s[max(i, 0):], close)
+	if i < 0 || j < 0 {
+		panic(fmt.Sprintf("hostile: %q...%q not found in %s", open, close, s))
+	}
+	return []byte(s[:i] + s[i+j+len(close):])
 }
 
 // Cases returns the catalogue, with every report stamped at now.
@@ -121,6 +136,44 @@ func Cases(now time.Time) []Case {
 				return marshal(ev)
 			}(),
 			Stage: pipeline.ErrDropped, Cause: state.ErrFutureTime,
+		},
+		{
+			Name: "retype-to-space", Description: "A ground unit's next report relabels it as a satellite, which has no speed limit, and moves it 100 km in a second.",
+			Expect: "dropped by state as implausible: the stricter of the old and new environment's limits applies",
+			Setup:  [][]byte{base("retype-to-space")},
+			Attack: func() []byte {
+				ev := event(uid("retype-to-space"), now.Add(time.Second))
+				ev.Type = "a-f-P"
+				ev.Point.Lat += 0.9
+				return marshal(ev)
+			}(),
+			Stage: pipeline.ErrDropped, Cause: state.ErrImplausible,
+		},
+		{
+			Name: "huge-uncertainty", Description: "A report claims its position is only good to 20,000 km, so a 100 km jump in a second looks excusable.",
+			Expect: "dropped by state as implausible: a report's uncertainty excuses at most a kilometer",
+			Setup:  [][]byte{base("huge-uncertainty")},
+			Attack: func() []byte {
+				ev := event(uid("huge-uncertainty"), now.Add(time.Second))
+				ev.Point.CE = 20_000_000
+				ev.Point.Lat += 0.9
+				return marshal(ev)
+			}(),
+			Stage: pipeline.ErrDropped, Cause: state.ErrImplausible,
+		},
+		{
+			Name: "uid-flood", Description: "Report after report, each from a new uid, to fill the gateway's memory.",
+			Expect: "dropped by state at the entity limit; run the gateway with -max-entities 8 to see it after eight",
+			Setup: func() [][]byte {
+				var out [][]byte
+				for i := range 8 {
+					out = append(out, base(fmt.Sprintf("uid-flood-%d", i)))
+				}
+				return out
+			}(),
+			Attack:      base("uid-flood-8"),
+			MaxEntities: 8,
+			Stage:       pipeline.ErrDropped, Cause: state.ErrFull,
 		},
 		{
 			Name: "far-future-stale", Description: "A report claims to stay valid until 2099.",
@@ -214,6 +267,119 @@ func Cases(now time.Time) []Case {
 			Stage:  pipeline.ErrMap, Cause: mapping.ErrUnsupported,
 		},
 		{
+			Name: "shadow-attribute", Description: "A report drops its latitude and puts one in a foreign namespace, which Go's XML decoder would read as the real one.",
+			Expect: "refused by the parser: duplicate attribute (a namespaced attribute named like a CoT one)",
+			Attack: edit(base("shadow-attribute"), `lat="40.3428"`, `xmlns:x="urn:x" x:lat="40.9"`),
+			Stage:  pipeline.ErrParse, Cause: cot.ErrDuplicateAttr,
+		},
+		{
+			Name: "hex-coordinate", Description: "A latitude written as a hexadecimal float, which Go reads as a number and other CoT parsers don't.",
+			Expect: "refused by the parser: invalid field value",
+			Attack: edit(base("hex-coordinate"), `lat="40.3428"`, `lat="0x1.42bfp+5"`),
+			Stage:  pipeline.ErrParse, Cause: cot.ErrInvalidField,
+		},
+		{
+			Name: "no-position", Description: "A report with no position at all, hoping it lands at 0,0.",
+			Expect: "refused by the parser: missing <point>",
+			Attack: without(base("no-position"), "<point", "</point>"),
+			Stage:  pipeline.ErrParse, Cause: cot.ErrMissing,
+		},
+		{
+			Name: "empty-uid", Description: "A report with an empty uid, hoping every such report collapses into one track.",
+			Expect: "refused by the parser: invalid field value",
+			Attack: edit(base("empty-uid"), `uid="hostile-empty-uid"`, `uid=""`),
+			Stage:  pipeline.ErrParse, Cause: cot.ErrInvalidField,
+		},
+		{
+			Name: "element-flood", Description: "A report stuffs its detail with 3,000 empty elements, to make a parser build a huge tree.",
+			Expect: "refused by the parser: too many elements",
+			Attack: edit(base("element-flood"), `<detail>`, "<detail>"+strings.Repeat("<x/>", 3000)),
+			Stage:  pipeline.ErrParse, Cause: cot.ErrTooManyElements,
+		},
+		{
+			Name: "processing-instruction", Description: "A report comes with a stylesheet instruction, the hook an XSLT-processing reader would fetch and run.",
+			Expect: "refused by the parser: only an XML declaration may precede the event",
+			Attack: append([]byte(`<?xml-stylesheet type="text/xsl" href="https://example.invalid/x.xsl"?>`), base("processing-instruction")...),
+			Stage:  pipeline.ErrParse, Cause: cot.ErrProcInst,
+		},
+		{
+			Name: "impossible-track", Description: "A report's track has a course of 720 degrees and a negative speed.",
+			Expect: "refused by the parser: invalid field value",
+			Attack: edit(base("impossible-track"), `<detail>`, `<detail><track course="720" speed="-3"></track>`),
+			Stage:  pipeline.ErrParse, Cause: cot.ErrInvalidField,
+		},
+		{
+			Name: "unknown-dimension", Description: "A type with a battle dimension letter MIL-STD-2525 doesn't define.",
+			Expect: "refused by the mapper: unknown battle dimension",
+			Attack: edit(base("unknown-dimension"), `type="a-f-G-U-C"`, `type="a-f-Q-U-C"`),
+			Stage:  pipeline.ErrMap, Cause: mapping.ErrUnsupported,
+		},
+		{
+			Name: "duplicate-coordinate", Description: "A report gives two latitudes, hoping two parsers read different ones.",
+			Expect: "refused by the parser: duplicate attribute",
+			Attack: edit(base("duplicate-coordinate"), `lat="40.3428"`, `lat="40.3428" lat="0"`),
+			Stage:  pipeline.ErrParse, Cause: cot.ErrDuplicateAttr,
+		},
+		{
+			Name: "missing-latitude", Description: "A report gives a longitude but no latitude, hoping a reader fills in 0.",
+			Expect: "refused by the parser: missing attribute",
+			Attack: edit(base("missing-latitude"), ` lat="40.3428"`, ``),
+			Stage:  pipeline.ErrParse, Cause: cot.ErrMissing,
+		},
+		{
+			Name: "no-stale", Description: "A report with no stale time, hoping to stay on the picture forever.",
+			Expect: "refused by the parser: missing attribute",
+			Attack: func() []byte {
+				b := base("no-stale")
+				stale := fmt.Sprintf(` stale="%s"`, now.Add(2*time.Minute).UTC().Format("2006-01-02T15:04:05.000Z"))
+				return edit(b, stale, ``)
+			}(),
+			Stage: pipeline.ErrParse, Cause: cot.ErrMissing,
+		},
+		{
+			Name: "year-zero", Description: "A report stamped in the year 0, which Go parses but no RFC 3339 reader downstream could read back.",
+			Expect: "refused by the parser: invalid field value",
+			Attack: func() []byte {
+				ev := event(uid("year-zero"), time.Date(0, 11, 27, 16, 0, 0, 0, time.UTC))
+				return marshal(ev)
+			}(),
+			Stage: pipeline.ErrParse, Cause: cot.ErrInvalidField,
+		},
+		{
+			Name: "markup-in-type", Description: "A type with markup in it, which would land in the entity's platform type and any page that shows it.",
+			Expect: "refused by the parser: invalid field value",
+			Attack: edit(base("markup-in-type"), `type="a-f-G-U-C"`, `type="a-f-G-&lt;script&gt;"`),
+			Stage:  pipeline.ErrParse, Cause: cot.ErrInvalidField,
+		},
+		{
+			Name: "legacy-encoding", Description: "A report declares a legacy character set, so a reader that honors it decodes its bytes as different text.",
+			Expect: "ends the stream: the framer reads UTF-8 only",
+			Attack: append([]byte(`<?xml version="1.0" encoding="ISO-8859-1"?>`), base("legacy-encoding")...),
+			Cause:  transport.ErrMalformedStream,
+		},
+		{
+			Name: "comment-close-tag", Description: "A comment holding </event>, to cut short a framer that looks for the closing tag.",
+			Expect: "published intact: the comment is just a comment",
+			Attack: edit(base("comment-close-tag"), `<detail>`, `<!-- </event> --><detail>`),
+			Check: func(e entity.Entity) error {
+				if e.Aliases == nil || e.Aliases.Name == nil || *e.Aliases.Name != "HOSTILE-TEST" {
+					return fmt.Errorf("the report didn't come through whole: %+v", e.Aliases)
+				}
+				return nil
+			},
+		},
+		{
+			Name: "overlong-type", Description: "A type with ten function atoms, more than a symbol code can hold.",
+			Expect: "published with the generic symbol for a friendly ground unit, not a symbol cut off or overrun",
+			Attack: edit(base("overlong-type"), `type="a-f-G-U-C"`, `type="a-f-G-U-C-I-A-B-C-D-E-F"`),
+			Check: func(e entity.Entity) error {
+				if e.Symbology == nil || e.Symbology.MilStd2525C == nil || e.Symbology.MilStd2525C.SIDC == nil || *e.Symbology.MilStd2525C.SIDC != "SFGP-----------" {
+					return fmt.Errorf("symbol %+v, want SFGP-----------", e.Symbology)
+				}
+				return nil
+			},
+		},
+		{
 			Name: "garbage", Description: "Text that isn't XML at all, between two messages.",
 			Expect: "refused by the parser, and the next message still gets through",
 			Attack: []byte("GET / HTTP/1.1\r\n\r\n"),
@@ -230,6 +396,15 @@ func Cases(now time.Time) []Case {
 			Expect: "ends the stream: message too large",
 			Attack: edit(base("oversized"), `<detail>`, `<detail><remarks>`+strings.Repeat("A", 100<<10)+`</remarks>`),
 			Cause:  transport.ErrFrameTooLarge,
+		},
+		{
+			Name: "truncated", Description: "A report cut off partway, as when a connection drops mid-message.",
+			Expect: "ends the stream: the partial message is never parsed or published",
+			Attack: func() []byte {
+				b := base("truncated")
+				return b[:len(b)/2]
+			}(),
+			Cause: transport.ErrTruncated,
 		},
 	}
 	return cases

@@ -13,6 +13,7 @@ import (
 	"github.com/erikfailing/tak-interop-gateway/internal/mapping"
 	"github.com/erikfailing/tak-interop-gateway/internal/pipeline"
 	"github.com/erikfailing/tak-interop-gateway/internal/publish"
+	"github.com/erikfailing/tak-interop-gateway/internal/state"
 	"github.com/erikfailing/tak-interop-gateway/internal/transport"
 )
 
@@ -29,6 +30,7 @@ func TestCases(t *testing.T) {
 			mem := &publish.Memory{}
 			p, err := pipeline.New(pipeline.Config{
 				Mapping:   mapping.Config{Source: "hostile-test", TrackQuality: mapping.DefaultTrackQuality},
+				State:     state.Config{MaxEntities: c.MaxEntities},
 				Publisher: mem, Clock: func() time.Time { return now.Add(500 * time.Millisecond) },
 			})
 			if err != nil {

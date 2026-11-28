@@ -27,14 +27,14 @@ Keeping the core free of network and SDK code means:
 | Package | Responsibility |
 |---|---|
 | `cmd/takgw` | The binary and its subcommands. `serve` reads CoT from stdin, a listener (plain TCP or mutual TLS, with a connection limit that counts only verified connections, a 5-second handshake limit, caps on handshakes in progress overall and per address, an idle timeout and a bounded queue in front of the pipeline) or a TAK server it connects to over mutual TLS, reconnecting with backoff; it publishes as JSON lines or to Lattice. `preflight` checks entity JSON lines. `readback` round-trips test entities. `devcerts` writes development certificates. |
-| `cmd/cot-gen` | Writes a synthetic, labeled search-and-rescue scenario as CoT, to stdout or a TCP listener, plain or mutual TLS |
+| `cmd/cot-gen` | Writes a synthetic, labeled search-and-rescue scenario as CoT, each event after the XML declaration ATAK writes, to stdout or a TCP listener, plain or mutual TLS |
 | `cmd/hostile-sender` | Fires the `internal/hostile` catalogue at a gateway you run: to stdout as one stream, or one TCP connection per case, with a second client identity for the impersonation case |
-| `internal/cotgen` | The deterministic scenario behind `cot-gen` |
+| `internal/cotgen` | The deterministic scenario behind `cot-gen`: a search team sweeping its lanes and the last known position, and optionally aircraft circling it with altitude, parked vehicles, what a TAK network does to a feed (rebroadcasts, late relays, a member out of coverage past its stale time), the non-position traffic clients send (GeoChat, a clue marker), and the incident's reported picture (a command post marked valid for a year, a neutral hiking party, a pending sighting) |
 | `preflight` | Entity Preflight: the documented acceptance rules for a candidate entity, each with an ID, a severity and pinned links to the public documentation it encodes. See [rules.md](rules.md) and the section below. Public, so other Go projects can import it. |
 | `readback` | Publishes entities, reads each back in a separate request, and diffs them field by field: dropped and changed fields fail, added ones (such as a server-filled `createdTime`) are reported. Timestamps naming the same instant, and numbers with the same value, count as equal however they're written. SDK-free: it talks through a two-method `Client` interface. Public. |
 | `internal/transport` | `Framer`: splits a TCP stream into one size-limited message per event, using the parser's own tokenizer. `ServerTLS` and `ClientTLS`: mutual-TLS configs for accepting TAK clients and for connecting to a TAK server, TLS 1.2 or later, trusting only the authority given (not the system roots, since TAK servers run their own), with no way to skip verification. |
 | `internal/devcert` | Writes a throwaway authority, a server certificate and two client certificates, the second an "intruder" for impersonation tests (P-256, 30 days, keys mode 0600, never overwriting), for `takgw devcerts` and for tests. Not for production. |
-| `internal/hostile` | A catalogue of 20 hostile and broken inputs, each with the exact outcome the gateway must give: replays, rewinds, teleports, impersonation, a report stamped an hour ahead, a 2099 stale time, NaN and out-of-range coordinates, duplicate attributes and elements, deep nesting, a DTD, an undefined entity, a control character, a foreign namespace, impossible times, unknown affiliations, stray text and an oversized message. Its test runs every case through the real framer and pipeline. |
+| `internal/hostile` | A catalogue of 40 hostile and broken inputs, each with the exact outcome the gateway must give. Against the state stage: replays, rewinds, teleports, a unit retyped as a satellite or claiming 20,000 km of uncertainty to excuse a jump, impersonation, a report stamped an hour ahead, and a flood of new uids. Against the parser: NaN, hexadecimal, out-of-range and missing coordinates, a missing position or stale time, duplicate and namespace-shadowed attributes, duplicate elements, deep nesting and element floods, a DTD, a stylesheet instruction, a legacy character set, an undefined entity, control characters, markup in the type, an empty uid, impossible times and tracks, a foreign namespace, stray text, and oversized and truncated messages. Against the mapper: unknown affiliations and battle dimensions, and a report already stale. And three that must get through, correctly: a 2099 stale time, clamped under 30 days; a comment holding `</event>`, whole; and a type too long for a symbol code, with the generic symbol. Its test runs every case through the real framer and pipeline. |
 | `internal/cot` | The CoT event model (shared by the generator and the parser), and `Parse`: size, depth and element limits, one unnamespaced root, no directives or duplicates (including a namespaced attribute encoding/xml could read as a CoT one), then field validation: decimal numbers only, as XML Schema writes them, and years 1 to 9999 |
 | `entity` | An SDK-free model of the Lattice entity fields this project sets, with the REST API's JSON field names. Public, so Entity Preflight and other Go projects can use it. |
 | `internal/mapping` | CoT event to candidate entity. See the mapping table below. |
@@ -129,6 +129,12 @@ from the code, and a test fails if the committed copy is stale.
 - An integration test runs `cot-gen` through the parser, the mapper and Entity Preflight for 20 ticks, with one
   Checker throughout, and requires zero violations of any severity. Another maps every CoT affiliation and battle
   dimension and requires the same.
+- `TestGenuineTraffic` (in `internal/pipeline`) streams five minutes of the whole `cot-gen` scenario, written as ATAK
+  writes it, through the framer and the pipeline. An oracle works out from each message's place in the stream alone
+  what it should come to: a moving track is published, the marker and vehicles are published or held back as
+  unchanged, a rebroadcast is a repeat, a late relay is out of order, and GeoChat and markers are refused as not
+  atoms. Every published entity must pass preflight with no finding, the command post's year-long stale must be
+  clamped, and the member out of coverage past its stale time must be published again when it returns.
 - `FuzzCheckJSON` (in `preflight`) feeds arbitrary bytes to `CheckJSON`. It must never panic, must refuse with
   `ErrInvalidJSON` or return violations that name a real rule, and must give the same answer on a second run. CI runs
   it for 30 seconds on every push.
@@ -167,7 +173,10 @@ from the code, and a test fails if the committed copy is stale.
   sent. Others pin the request (method, path, both credential headers), the error classes, the base-URL rules, and
   that neither a printed config nor an error message ever contains a token.
 - The hostile catalogue is a test: every case runs through the real framer and pipeline on its own stream and must get
-  exactly its stated outcome. `serve` is also tested end to end with it: fed on stdin, it must turn the gateway's
+  exactly its stated outcome. Between them, the catalogue and the genuine traffic reach 85% of the statements on the
+  stream path (the framer, parser, mapper, state stage and pipeline); the rest are refusals no stream can trigger,
+  such as configuration errors, or mapper branches neither a search-and-rescue feed nor an attack calls for, which
+  the unit and fuzz tests cover. `serve` is also tested end to end with it: fed on stdin, it must turn the gateway's
   asset to a warning and then to offline at the stop, and over mutual TLS a second client certificate claiming a live
   track must be dropped. The teleport check is part of `FuzzPipeline`'s reference model, so every fuzzed report is
   published or dropped exactly as the speed limits say.

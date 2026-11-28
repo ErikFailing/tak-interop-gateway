@@ -36,13 +36,15 @@ One binary, `takgw`, with four commands, and two test tools:
 
 ```console
 $ go run ./cmd/cot-gen -ticks 10 | go run ./cmd/takgw serve -stdin -source demo -simulated | go run ./cmd/takgw preflight -strict
-takgw serve: 50 messages: 41 published, 9 dropped (unchanged 9), 0 unparsable, 0 unmappable, 0 rejected by preflight, 0 publish errors, 0 stream errors; 5 entities tracked
-takgw preflight: 41 entities checked: 0 errors, 0 warnings, 0 unreadable
+takgw serve: 82 messages: 52 published, 30 dropped (repeated 10, out-of-order 2, unchanged 18), 0 unparsable, 0 unmappable, 0 rejected by preflight, 0 publish errors, 0 stream errors; 7 entities tracked
+takgw preflight: 52 entities checked: 0 errors, 0 warnings, 0 unreadable
 ```
 
-The walkers move every tick, so each of their reports is published. The last-known-position marker never moves, so
-after its first publish it is held back until the 30-second refresh is due, on the gateway's clock. Over TCP, in real
-time:
+Each tick holds four walkers, a helicopter circling the last known position, the position marker itself and a parked
+vehicle, and the network rebroadcasts one report a tick and relays one late every fourth tick; the gateway drops those
+as repeated or out of order. The walkers and the helicopter move every tick, so all their reports are published. The
+marker and the vehicle never move, so after their first publish they're held back until the 30-second refresh is due,
+on the gateway's clock; written all at once, this run is over before then. Over TCP, in real time:
 
 ```bash
 go run ./cmd/takgw serve -listen 127.0.0.1:8087 -source demo -simulated -out entities.jsonl   # Ctrl-C to stop
@@ -119,7 +121,7 @@ and publishing (a warning while some publishes fail, failing while none get thro
 itself once more as offline; if the gateway dies, the asset expires within 90 seconds. Its ID comes from a namespace
 of its own, so no CoT uid can overwrite it.
 
-`hostile-sender` fires 20 hostile cases at a gateway you run, each with the outcome the gateway must give; the same
+`hostile-sender` fires 40 hostile cases at a gateway you run, each with the outcome the gateway must give; the same
 catalogue is a test suite. Over mutual TLS, with the second identity `devcerts` writes for the impersonation case:
 
 ```bash
@@ -134,18 +136,25 @@ go run ./cmd/hostile-sender -tcp 127.0.0.1:8089 -tls-ca devcerts/ca.pem \
 From one such run, with `cot-gen` streaming a normal feed alongside:
 
 ```text
-level=WARN msg="dropped a suspect report" name=HOSTILE-TEST reason=implausible err="... the report implies a speed nothing in its environment can reach ..."
+level=WARN msg="dropped a suspect report" name=HOSTILE-TEST reason=implausible err="... over the 140 m/s limit for ENVIRONMENT_LAND"
 level=WARN msg="dropped a suspect report" name=HOSTILE-TEST reason=origin-conflict err="... the entity is being published from another origin ..."
 level=WARN msg="dropped a suspect report" name=HOSTILE-TEST reason=future-time err="... the report is stamped further ahead of the gateway's clock than a clock should drift ..."
+level=WARN msg="dropped a suspect report" name=HOSTILE-TEST reason=implausible err="... over the 140 m/s limit for ENVIRONMENT_LAND (last published as ENVIRONMENT_LAND, now reported as ENVIRONMENT_SPACE)"
+level=WARN msg="dropped a suspect report" name=HOSTILE-TEST reason=implausible err="... moving 100076 m in 1s means at least 99066 m/s, over the 140 m/s limit for ENVIRONMENT_LAND"
+level=WARN msg="connection closed on error" err="transport: malformed CoT stream: xml: encoding \"ISO-8859-1\" declared but Decoder.CharsetReader is nil"
 level=WARN msg="connection closed on error" err="transport: malformed CoT stream: XML syntax error on line 1: invalid character entity &lol9;"
 level=WARN msg="connection closed on error" err="transport: CoT message exceeds the size limit: limit 65536 bytes"
-takgw serve: 62 messages: 39 published, 11 dropped (repeated 1, out-of-order 1, unchanged 6, future-time 1, implausible 1, origin-conflict 1), 10 unparsable, 2 unmappable, 0 rejected by preflight, 0 publish errors, 2 stream errors; 10 entities tracked
+level=WARN msg="connection closed on error" err="transport: stream ended in the middle of a message: XML syntax error on line 2: unexpected EOF"
+takgw serve: 116 messages: 62 published, 29 dropped (repeated 9, out-of-order 3, unchanged 12, future-time 1, implausible 3, origin-conflict 1), 22 unparsable, 3 unmappable, 0 rejected by preflight, 0 publish errors, 4 stream errors; 25 entities tracked
 ```
 
-The gateway's asset went from healthy to a warning for two intervals ("in the last 5s: 1 implausible jump, 1 report
-from another origin for a live track, 1 report stamped too far in the future, 3 unparsable messages", then "2
-connections ended by unreadable input or failed handshakes, 7 unparsable messages"), back to healthy, and to offline
-at the stop. `hostile-sender -list` describes every case.
+The three implausible jumps are a teleport, a ground unit retyped as a satellite, and a report claiming 20,000 km of
+uncertainty: only a kilometer of it counts. The gateway's asset went from healthy to a warning for three intervals
+("in the last 5s: 3 implausible jumps, 1 report from another origin for a live track, 1 report stamped too far in the
+future", then "15 unparsable messages", then "3 connections ended by unreadable input or failed handshakes, 7
+unparsable messages"), back to healthy, and to offline at the stop. The connection cut off mid-message is a stream
+error but not suspect, since a dropped connection does the same. The entity-limit case needs the gateway run with
+`-max-entities 8` to show; `hostile-sender -list` describes every case.
 
 ## Publishing to Lattice, and readback
 
@@ -263,12 +272,20 @@ Failing inputs are saved under each package's `testdata/fuzz/` and replayed by p
 
 ## Test data: `cot-gen`
 
-`cot-gen` writes a synthetic search-and-rescue scenario as CoT events, one XML event per line. A search team walks
-north abreast while a fixed marker shows the missing person's last known position. Every event is labeled as
-simulated in its remarks, and a given `-seed` and `-start` always produce the same output.
+`cot-gen` writes a synthetic search-and-rescue scenario as CoT events, one per line, each after the XML declaration
+ATAK writes. A search team sweeps its lanes abreast while a fixed marker shows the missing person's last known
+position, a helicopter circles it with drones if asked for (`-aircraft`), vehicles wait at the trailhead
+(`-vehicles`), and the walkers and vehicles report the ground's height (`-elevation`). By default the network does what
+TAK networks do (`-network`): it rebroadcasts one report a tick, relays one late every fourth tick, and loses a member
+from coverage for longer than its reports stay valid, then gets it back. Two kinds of traffic are opt-in, since a real
+TAK server would keep them: `-chatter` adds GeoChat messages and a clue marker, which the gateway refuses because they
+aren't position reports, and `-reports` a command post marked to stay valid for a year (the gateway clamps it under
+30 days), a neutral hiking party and a pending sighting. Every event is labeled as simulated in its remarks, and a
+given `-seed` and `-start` always produce the same output. `TestGenuineTraffic` runs the whole scenario through the
+gateway and checks that every message comes to what its place in the stream calls for.
 
 ```bash
-# Three ticks of four team members, to stdout
+# Three ticks, to stdout
 go run ./cmd/cot-gen -ticks 3
 
 # Stream to a local TAK server's TCP input in real time, until Ctrl-C

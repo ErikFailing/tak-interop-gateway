@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/xml"
 	"io"
 	"net"
 	"strings"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/erikfailing/tak-interop-gateway/internal/cot"
+	"github.com/erikfailing/tak-interop-gateway/internal/cotgen"
 	"github.com/erikfailing/tak-interop-gateway/internal/devcert"
 	"github.com/erikfailing/tak-interop-gateway/internal/transport"
 )
@@ -36,14 +36,34 @@ func TestStdout(t *testing.T) {
 		t.Fatalf("exit code %d, stderr: %s", code, stderr.String())
 	}
 	got := lines(stdout.String())
-	if want := 2 * (3 + 1); len(got) != want { // two ticks of three members plus the marker
+	// Each tick: three members, the marker, the helicopter, the vehicle, and one report the mesh rebroadcasts.
+	if want := 2 * (3 + 1 + 1 + 1 + 1); len(got) != want {
 		t.Fatalf("got %d lines, want %d", len(got), want)
 	}
 	for _, l := range got {
-		var ev cot.Event
-		if err := xml.Unmarshal([]byte(l), &ev); err != nil {
-			t.Errorf("line does not parse as a CoT event: %v\n%s", err, l)
+		if !strings.HasPrefix(l, cotgen.Declaration) {
+			t.Errorf("line lacks ATAK's XML declaration: %s", l)
 		}
+		if _, err := cot.Parse([]byte(l)); err != nil {
+			t.Errorf("the gateway's parser refuses a line: %v\n%s", err, l)
+		}
+	}
+}
+
+// TestScenarioFlags checks the flags for the scenario's optional parts: bad values are usage errors, and -chatter
+// adds GeoChat.
+func TestScenarioFlags(t *testing.T) {
+	for _, args := range [][]string{{"-aircraft=11"}, {"-vehicles=-1"}, {"-elevation=10000"}} {
+		if code := run(context.Background(), append([]string{"-ticks=1"}, args...), io.Discard, io.Discard); code != 2 {
+			t.Errorf("%v: exit code %d, want 2", args, code)
+		}
+	}
+	var stdout bytes.Buffer
+	if code := run(context.Background(), []string{"-ticks=6", "-chatter", fixedStart}, &stdout, io.Discard); code != 0 {
+		t.Fatalf("exit code %d", code)
+	}
+	if !strings.Contains(stdout.String(), `type="b-t-f"`) {
+		t.Error("-chatter wrote no GeoChat message in six ticks")
 	}
 }
 
@@ -107,7 +127,7 @@ func TestTCP(t *testing.T) {
 		received <- string(b)
 	}()
 
-	args := []string{"-ticks=1", "-units=2", fixedStart, "-tcp=" + ln.Addr().String()}
+	args := []string{"-ticks=1", "-units=2", "-aircraft=0", "-vehicles=0", "-network=false", fixedStart, "-tcp=" + ln.Addr().String()}
 	var stdout, stderr bytes.Buffer
 	if code := run(context.Background(), args, &stdout, &stderr); code != 0 {
 		t.Fatalf("exit code %d, stderr: %s", code, stderr.String())
@@ -147,7 +167,7 @@ func TestTLS(t *testing.T) {
 		b, _ := io.ReadAll(conn)
 		received <- string(b)
 	}()
-	args := []string{"-ticks=1", "-units=2", fixedStart, "-tcp=" + ln.Addr().String(),
+	args := []string{"-ticks=1", "-units=2", "-aircraft=0", "-vehicles=0", "-network=false", fixedStart, "-tcp=" + ln.Addr().String(),
 		"-tls-cert=" + f.ClientCert, "-tls-key=" + f.ClientKey, "-tls-ca=" + f.CA}
 	var stderr bytes.Buffer
 	if code := run(context.Background(), args, io.Discard, &stderr); code != 0 {

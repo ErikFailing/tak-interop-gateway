@@ -51,12 +51,12 @@ func TestServeHealth(t *testing.T) {
 		t.Fatalf("exit %d\nstderr: %s", code, stderr.String())
 	}
 	out, log := stdout.String(), stderr.String()
-	for _, want := range []string{`"healthStatus":"HEALTH_STATUS_OFFLINE"`, `"connectionStatus":"CONNECTION_STATUS_OFFLINE"`, `"template":"TEMPLATE_ASSET"`, "1 implausible jump"} {
+	for _, want := range []string{`"healthStatus":"HEALTH_STATUS_OFFLINE"`, `"connectionStatus":"CONNECTION_STATUS_OFFLINE"`, `"template":"TEMPLATE_ASSET"`, "implausible jump"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %s", want)
 		}
 	}
-	for _, want := range []string{"publishing the gateway's own asset", "dropped a suspect report", "implausible 1", "published the gateway's own asset as offline"} {
+	for _, want := range []string{"publishing the gateway's own asset", "dropped a suspect report", "implausible 3", "published the gateway's own asset as offline"} {
 		if !strings.Contains(log, want) {
 			t.Errorf("stderr = %q, want it to contain %q", log, want)
 		}

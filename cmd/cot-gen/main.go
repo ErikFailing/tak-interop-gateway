@@ -1,5 +1,10 @@
 // Command cot-gen writes a synthetic, clearly labeled search-and-rescue scenario as Cursor-on-Target events, one XML
-// event per line, to stdout or to a TCP listener such as a local TAK server. Every event is marked as simulated.
+// event per line with the XML declaration ATAK writes, to stdout or to a TCP listener such as a local TAK server.
+// Every event is marked as simulated. By default a search team walks its lanes while a helicopter circles the last
+// known position, a vehicle waits at the trailhead, and the network rebroadcasts, relays late and loses a member for a
+// while, as TAK networks do; -chatter adds GeoChat messages and a clue marker, and -reports a command post, a hiking
+// party and a sighting. Both are off by default, since a real TAK server would keep them: the command post's marker
+// claims to stay valid for a year.
 //
 // Examples:
 //
@@ -11,7 +16,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/xml"
 	"errors"
 	"flag"
 	"fmt"
@@ -47,6 +51,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	start := fs.String("start", "", "timestamp of the first tick in RFC 3339 (default: now)")
 	tcpAddr := fs.String("tcp", "", "send to this host:port over TCP instead of stdout")
 	realtime := fs.Bool("realtime", false, "wait -interval between ticks instead of writing them all at once")
+	elevation := fs.Float64("elevation", 2880, "the ground's height above the WGS84 ellipsoid at -origin, in meters, or 0 for unknown; the default suits the default origin")
+	aircraft := fs.Int("aircraft", 1, "aircraft circling the last known position: a helicopter, then drones")
+	vehicles := fs.Int("vehicles", 1, "vehicles parked at the trailhead")
+	network := fs.Bool("network", true, "rebroadcast and relay reports late, and take a member out of coverage for a while, as a TAK network does")
+	chatter := fs.Bool("chatter", false, "add GeoChat messages and a clue marker, the non-position traffic TAK clients send")
+	reports := fs.Bool("reports", false, "add a command post marked to stay valid for a year, a hiking party and a phoned-in sighting")
 	var tlsFlags cli.ClientTLS
 	tlsFlags.Register(fs, "tcp")
 	if err := fs.Parse(args); err != nil {
@@ -78,6 +88,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	scenario, err := cotgen.New(cotgen.Config{
 		Units: *units, Origin: pos, Start: startTime, Interval: *interval, Stale: *stale, Seed: *seed,
+		Elevation: *elevation, Aircraft: *aircraft, Vehicles: *vehicles, Network: *network, Chatter: *chatter, Reports: *reports,
 	})
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
@@ -125,7 +136,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			}
 		}
 		for _, ev := range scenario.Next() {
-			b, err := xml.Marshal(ev)
+			b, err := cotgen.Encode(ev)
 			if err != nil {
 				return fail(stderr, 1, "marshal: %v", err)
 			}
